@@ -234,32 +234,25 @@ fn chat(
             if delta.get("role").is_some() && !eq(delta, "role", "assistant") {
                 return Err(invalid("delta.role"));
             }
-            if matches!(profile, Profile::OpenAiCompatible(_))
-                && delta.get("reasoning_content").is_some()
-                && delta.get("reasoning").is_some()
-            {
-                return Err(Error::InvalidInput {
-                    field: "reasoning_content",
-                    reason: "multiple reasoning field aliases",
-                });
-            }
-            for name in ["reasoning_content", "reasoning"] {
-                if let Some(text) = optional(delta, name)? {
-                    if !matches!(profile, Profile::OpenAiCompatible(_)) {
-                        return Err(Error::Unsupported {
-                            feature: "vendor reasoning requires OpenAiCompatible profile",
-                        });
-                    }
-                    sink.delta(
-                        Key {
-                            choice: choice_index,
-                            index: u32::MAX - 2,
-                            part: 0,
-                        },
-                        BlockKind::Reasoning,
-                        text,
-                    )?;
+            if let Some(reasoning) = crate::protocol::chat_reasoning(delta)? {
+                if !matches!(profile, Profile::OpenAiCompatible(_)) {
+                    return Err(Error::Unsupported {
+                        feature: "vendor reasoning requires OpenAiCompatible profile",
+                    });
                 }
+                sink.delta(
+                    Key {
+                        choice: choice_index,
+                        index: u32::MAX - 2,
+                        part: 0,
+                    },
+                    BlockKind::Reasoning,
+                    Text::Json(
+                        reasoning
+                            .as_string()
+                            .ok_or_else(|| invalid("reasoning_content"))?,
+                    ),
+                )?;
             }
             if let Some(text) = optional(delta, "content")? {
                 sink.delta(

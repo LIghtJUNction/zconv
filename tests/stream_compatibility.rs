@@ -408,14 +408,17 @@ fn chat_reasoning_aliases_are_profiled_and_cannot_double_append() {
         );
         let duplicate = wire.replace(
             "\"reasoning\":\"thought\"",
-            "\"reasoning\":\"thought\",\"reasoning_content\":\"thought\"",
+            "\"reasoning\":\"\\u0074hought\",\"reasoning_content\":\"thought\"",
         );
-        let failure = run(duplicate.as_bytes(), config, 1, 1).unwrap_err();
+        let deduplicated = run(duplicate.as_bytes(), config, 1, 1).unwrap();
+        assert_eq!(deduplicated.0, converted.0);
+        let conflicting = duplicate.replace("\\u0074hought", "different thought");
+        let failure = run(conflicting.as_bytes(), config, 1, 1).unwrap_err();
         assert!(matches!(
             failure.0,
             Error::InvalidInput {
                 field: "reasoning_content",
-                reason: "multiple reasoning field aliases"
+                reason: "conflicting reasoning field aliases"
             }
         ));
         assert!(

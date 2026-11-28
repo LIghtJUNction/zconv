@@ -192,6 +192,11 @@ fn chat_reasoning_alias_arrays_keep_order_and_map_to_native_thoughts() {
     let input = br#"{"model":"m","messages":[{"role":"assistant","reasoning":["first ","second"],"content":"answer"}]}"#;
     let source = compatible(Protocol::OpenAiChat);
     let canonical = request(input, source, source, Strategy::Ir).unwrap();
+    let duplicated = br#"{"model":"m","messages":[{"role":"assistant","reasoning":["first ","second"],"reasoning_content":["\u0066irst ","second"],"content":"answer"}]}"#;
+    assert_eq!(
+        request(duplicated, source, source, Strategy::Ir).unwrap(),
+        canonical
+    );
     assert!(
         canonical.contains(r#""reasoning_content":"first second"#),
         "{canonical}"

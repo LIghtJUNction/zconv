@@ -881,19 +881,7 @@ impl<'s, 'a> Arena<'s, 'a> {
             )?;
         } else {
             if !matches!(self.source.profile, crate::Profile::Standard)
-                && v.get("reasoning_content").is_some()
-                && v.get("reasoning").is_some()
-            {
-                return Err(invalid(
-                    "reasoning_content",
-                    "multiple reasoning field aliases",
-                ));
-            }
-            if let Some(reasoning) = v
-                .get("reasoning_content")
-                .or_else(|| v.get("reasoning"))
-                .filter(|_| !matches!(self.source.profile, crate::Profile::Standard))
-                && !reasoning.is_null()
+                && let Some(reasoning) = super::chat_reasoning(v)?
             {
                 if r != Role::Assistant {
                     return Err(invalid("reasoning_content", "must belong to assistant"));

@@ -359,6 +359,149 @@ fn request_conversion(
 }
 
 #[test]
+fn responses_preserves_client_tool_declarations_and_history() {
+    let source = Protocol::OpenAiResponses;
+    let wire = br#"{
+        "model":"m",
+        "input":[
+            {"type":"message","role":"user","content":"find the count"},
+            {"type":"function_call","call_id":"count-1","name":"count","namespace":"inventory","arguments":"{}"},
+            {"type":"function_call_output","call_id":"count-1","output":"3"},
+            {"type":"custom_tool_call","call_id":"format-1","name":"format","input":"three"},
+            {"type":"custom_tool_call_output","call_id":"format-1","output":"3"}
+        ],
+        "tools":[
+            {"type":"custom","name":"format","format":{"type":"grammar","syntax":"regex","definition":"[a-z]+"}},
+            {"type":"function","name":"other_count","strict":false,"parameters":{"type":"object"}},
+            {"type":"namespace","name":"inventory","description":"Inventory","tools":[
+                {"type":"function","name":"count","strict":false,"parameters":{"type":"object"}},
+                {"type":"custom","name":"label","format":{"type":"text"}}
+            ]}
+        ],
+        "tool_choice":{"type":"custom","name":"format"}
+    }"#;
+    let converted = request_conversion(wire, source, source, Policy::default()).unwrap();
+    let mut original_tape = [Token::EMPTY; 512];
+    let mut converted_tape = [Token::EMPTY; 512];
+    let original = json::parse(wire, &mut original_tape, json::Limits::default()).unwrap();
+    let restored = json::parse(&converted, &mut converted_tape, json::Limits::default()).unwrap();
+    let mut tools = restored.root().get("tools").unwrap().array();
+    let mut input = restored.root().get("input").unwrap().array();
+    let mut source_tools = original.root().get("tools").unwrap().array();
+    let mut source_input = original.root().get("input").unwrap().array();
+    for position in 0..3 {
+        let actual = tools.next().unwrap();
+        let expected = source_tools.next().unwrap();
+        if position != 1 {
+            assert_eq!(actual.raw(), expected.raw());
+        } else {
+            assert!(
+                actual
+                    .get("type")
+                    .unwrap()
+                    .as_string()
+                    .unwrap()
+                    .eq_str("function")
+            );
+        }
+    }
+    for position in 0..5 {
+        let actual = input.next().unwrap();
+        let expected = source_input.next().unwrap();
+        if matches!(position, 1 | 3 | 4) {
+            assert_eq!(actual.raw(), expected.raw());
+        }
+    }
+    assert!(tools.next().is_none() && input.next().is_none());
+    assert_eq!(
+        restored.root().get("tool_choice").unwrap().raw(),
+        original.root().get("tool_choice").unwrap().raw()
+    );
+    let lossy = Policy {
+        drop_metadata: true,
+        drop_extensions: true,
+        ..Policy::default()
+    };
+    assert!(matches!(
+        request_conversion(wire, source, Protocol::OpenAiChat, lossy),
+        Err(Error::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn responses_rejects_invalid_or_hosted_tools_inside_namespace() {
+    let source = Protocol::OpenAiResponses;
+    for declaration in [
+        r#"{"type":"namespace","name":"inventory","description":"Inventory","tools":[]}"#,
+        r#"{"type":"namespace","name":"inventory","description":"Inventory","tools":[{"type":"web_search"}]}"#,
+        r#"{"type":"custom","name":"format","format":{"type":"grammar","syntax":"regex"}}"#,
+        r#"{"type":"custom","name":"format","format":{"type":"grammar","syntax":"unknown","definition":"a"}}"#,
+    ] {
+        let wire = format!(r#"{{"model":"m","input":"hello","tools":[{declaration}]}}"#);
+        assert!(request_conversion(wire.as_bytes(), source, source, Policy::default()).is_err());
+    }
+}
+
+#[test]
+fn responses_custom_tool_call_is_a_complete_tool_result() {
+    let format = Format::new(Protocol::OpenAiResponses);
+    let wire = br#"{
+        "id":"r", "model":"m", "object":"response", "created_at":1, "status":"completed",
+        "output":[
+            {"type":"custom_tool_call","id":"item-1","call_id":"call-1","name":"format","namespace":"inventory","input":"three"}
+        ]
+    }"#;
+    let mut tokens = [Token::EMPTY; 256];
+    let mut records = [Record::EMPTY; 32];
+    let doc = json::parse(wire, &mut tokens, json::Limits::default()).unwrap();
+    let response = protocol::decode_response(format, doc.root(), &mut records).unwrap();
+    assert!(response.records.iter().any(|record| matches!(
+        record,
+        Record::Choice(Choice {
+            finish: Finish::ToolCalls,
+            ..
+        })
+    )));
+    let original_item = doc
+        .root()
+        .get("output")
+        .unwrap()
+        .array()
+        .next()
+        .unwrap()
+        .raw();
+    let mut output = [0; 2048];
+    let mut scratch = [0; 1024];
+    let report = protocol::encode_response(
+        &response,
+        format,
+        &context(),
+        Policy::default(),
+        &mut output,
+        &mut scratch,
+        &mut tokens,
+    )
+    .unwrap();
+    let result = json::parse(
+        &output[..report.written],
+        &mut tokens,
+        json::Limits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        result
+            .root()
+            .get("output")
+            .unwrap()
+            .array()
+            .next()
+            .unwrap()
+            .raw(),
+        original_item
+    );
+}
+
+#[test]
 fn tools_definitions_calls_and_results_cross_all_modern_protocols() {
     let cases=[
         (Protocol::OpenAiChat,br#"{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{\"x\":1}"}}]},{"role":"tool","tool_call_id":"c","content":"{\"ok\":true}"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"integer"}}}}}]}"#.as_slice()),

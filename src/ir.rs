@@ -312,6 +312,11 @@ pub enum Record<'a> {
     Message(Message<'a>),
     Block(Block<'a>),
     Tool(Tool<'a>),
+    /// A tool declaration whose structure has meaning only in its source format.
+    NativeTool {
+        source: Format,
+        value: RawValue<'a>,
+    },
     Choice(Choice<'a>),
     Extension(Extension<'a>),
 }

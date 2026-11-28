@@ -1116,6 +1116,30 @@ impl<'s, 'a> Arena<'s, 'a> {
                 &["type", "role", "content", "id", "status"],
                 ptext(v, "id")?,
             )
+        } else if !interactions && responses_native_tool_item(v, ty)? {
+            let start = self.message_start()?;
+            self.block(
+                Content::Opaque {
+                    source: self.source,
+                    value: v.raw_value(),
+                },
+                None,
+                &[],
+                Presence::Missing,
+            )?;
+            self.message_end(
+                start,
+                if ty.eq_str("custom_tool_call_output") {
+                    Role::Tool
+                } else {
+                    Role::Assistant
+                },
+                Presence::Missing,
+                ContentShape::Array,
+                None,
+                &[],
+                Presence::Missing,
+            )
         } else if ty.eq_str("function_call") {
             let args = required(v, "arguments")?;
             let arguments = if interactions {
@@ -1320,19 +1344,29 @@ impl<'s, 'a> Arena<'s, 'a> {
 
     fn tool(&mut self, v: V<'a, '_>, legacy: bool) -> Result<(), Error> {
         object(v, "tool")?;
-        if matches!(
+        if let Some(ty) = v.get("type") {
+            let kind = text(ty, "type")?;
+            if self.source.protocol == Protocol::OpenAiResponses
+                && !legacy
+                && (kind.eq_str("custom") || kind.eq_str("namespace"))
+            {
+                responses_native_tool(v, kind)?;
+                self.push(Record::NativeTool {
+                    source: self.source,
+                    value: v.raw_value(),
+                })?;
+                return Ok(());
+            }
+            if !kind.eq_str("function") {
+                return Err(Error::Unsupported {
+                    feature: "built-in tool definition",
+                });
+            }
+        } else if matches!(
             self.source.protocol,
             Protocol::OpenAiResponses | Protocol::GeminiInteractions
-        ) && v.get("type").is_none()
-        {
+        ) {
             return Err(invalid("type", "function tool type required"));
-        }
-        if let Some(ty) = v.get("type")
-            && !text(ty, "type")?.eq_str("function")
-        {
-            return Err(Error::Unsupported {
-                feature: "built-in tool definition",
-            });
         }
         if self.source.protocol == Protocol::GeminiGenerateContent
             && v.get("parameters").is_some()
@@ -1390,6 +1424,93 @@ impl<'s, 'a> Arena<'s, 'a> {
         );
         Ok(())
     }
+}
+
+fn responses_tool_name(v: V<'_, '_>) -> Result<(), Error> {
+    if req_text(v, "name")?.decoded_len() == 0 {
+        return Err(invalid("name", "empty tool name"));
+    }
+    Ok(())
+}
+
+fn responses_native_tool(v: V<'_, '_>, kind: Text<'_>) -> Result<(), Error> {
+    if kind.eq_str("custom") {
+        return responses_custom_tool(v);
+    }
+    responses_tool_name(v)?;
+    req_text(v, "description")?;
+    let children = required(v, "tools")?;
+    array(children, "namespace.tools")?;
+    let mut children = children.array().peekable();
+    if children.peek().is_none() {
+        return Err(invalid("namespace.tools", "empty namespace"));
+    }
+    for child in children {
+        object(child, "namespace tool")?;
+        let kind = req_text(child, "type")?;
+        if kind.eq_str("custom") {
+            responses_custom_tool(child)?;
+        } else if kind.eq_str("function") {
+            responses_tool_name(child)?;
+            if let Presence::Value(parameters) = presence(child, "parameters") {
+                object(parameters, "parameters")?;
+            }
+            ptext(child, "description")?;
+            pbool(child, "strict")?;
+        } else {
+            return Err(Error::Unsupported {
+                feature: "Responses namespace member",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn responses_custom_tool(v: V<'_, '_>) -> Result<(), Error> {
+    responses_tool_name(v)?;
+    ptext(v, "description")?;
+    if let Some(format) = v.get("format") {
+        object(format, "format")?;
+        let kind = req_text(format, "type")?;
+        if kind.eq_str("grammar") {
+            req_text(format, "definition")?;
+            let syntax = req_text(format, "syntax")?;
+            if !syntax.eq_str("lark") && !syntax.eq_str("regex") {
+                return Err(invalid("syntax", "unknown custom tool grammar"));
+            }
+        } else if !kind.eq_str("text") {
+            return Err(invalid("format.type", "unknown custom tool format"));
+        }
+    }
+    Ok(())
+}
+
+fn responses_native_tool_item(v: V<'_, '_>, kind: Text<'_>) -> Result<bool, Error> {
+    if kind.eq_str("custom_tool_call_output") {
+        req_text(v, "call_id")?;
+        let output = required(v, "output")?;
+        if !matches!(output.kind(), Kind::String | Kind::Array) {
+            return Err(invalid("output", "expected string or array"));
+        }
+        return Ok(true);
+    }
+    let payload = if kind.eq_str("custom_tool_call") {
+        "input"
+    } else if kind.eq_str("function_call") && v.get("namespace").is_some_and(|v| !v.is_null()) {
+        "arguments"
+    } else {
+        return Ok(false);
+    };
+    if ptext(v, "namespace")?
+        .value()
+        .is_some_and(|ns| ns.decoded_len() == 0)
+    {
+        return Err(invalid("namespace", "empty namespace"));
+    }
+    responses_tool_name(v)?;
+    req_text(v, "call_id")?;
+    req_text(v, payload)?;
+    Ok(true)
 }
 
 fn reject_extra(v: V<'_, '_>, known: &[&str], feature: &'static str) -> Result<(), Error> {
@@ -1451,6 +1572,17 @@ fn tool_choice<'a, 't>(source: Format, v: Option<V<'a, 't>>) -> Result<ToolChoic
         });
     }
     object(v, "tool_choice")?;
+    if source.protocol == Protocol::OpenAiResponses
+        && v.get("type")
+            .and_then(Value::as_string)
+            .is_some_and(|kind| kind.eq_str("custom"))
+    {
+        responses_tool_name(v)?;
+        return Ok(ToolChoice::Opaque {
+            source,
+            value: v.raw_value(),
+        });
+    }
     if source.protocol == Protocol::AnthropicMessages {
         reject_extra(
             v,
@@ -2710,7 +2842,9 @@ fn response_header<'a, 't>(
                 has_calls |= item
                     .get("type")
                     .and_then(|v| v.as_string())
-                    .map(|s| s.eq_str("function_call"))
+                    .map(|s| {
+                        s.eq_str("function_call") || (!interactions && s.eq_str("custom_tool_call"))
+                    })
                     .unwrap_or(false);
                 a.response_item(item, interactions)?;
             }

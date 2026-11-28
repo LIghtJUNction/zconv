@@ -495,6 +495,13 @@ impl<'a> Encoder<'a, '_, '_, '_, '_, '_> {
                 Record::Tool(t) => {
                     self.check_span(t.extensions, index, self.records.len())?;
                 }
+                Record::NativeTool { source, .. }
+                    if source != self.target || source.protocol != Protocol::OpenAiResponses =>
+                {
+                    return Err(Error::Unsupported {
+                        feature: "native Responses tool declaration",
+                    });
+                }
                 _ => {}
             }
         }
@@ -2002,7 +2009,11 @@ impl<'a> Encoder<'a, '_, '_, '_, '_, '_> {
         shape: Presence<()>,
         legacy_shape: Presence<()>,
     ) -> Result<(), Error> {
-        if !self.records.iter().any(|r| matches!(r, Record::Tool(_))) {
+        if !self
+            .records
+            .iter()
+            .any(|r| matches!(r, Record::Tool(_) | Record::NativeTool { .. }))
+        {
             let legacy = self.source.protocol == Protocol::OpenAiChat
                 && self.target.protocol == Protocol::OpenAiChat
                 && !legacy_shape.is_missing();
@@ -2053,7 +2064,13 @@ impl<'a> Encoder<'a, '_, '_, '_, '_, '_> {
         }
         let mut tc = false;
         for record in self.records {
-            if let Record::Tool(tool) = record {
+            if let Record::NativeTool { value, .. } = record {
+                if tc {
+                    self.w.byte(b',');
+                }
+                tc = true;
+                self.w.raw(value.raw());
+            } else if let Record::Tool(tool) = record {
                 if tc {
                     self.w.byte(b',');
                 }

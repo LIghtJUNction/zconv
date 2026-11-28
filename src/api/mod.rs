@@ -6,12 +6,14 @@
 //! detaches a validated fragment from the tape. Unknown object fields are preserved.
 
 mod embeddings;
+mod generation;
 mod multipart;
 mod validate;
 
 pub use embeddings::{
     Embedding, EmbeddingInput, EmbeddingVector, EmbeddingsRequest, EmbeddingsResponse, Encoding,
 };
+pub use generation::GenerationEndpoint;
 pub use multipart::{FileUpload, Part, encode_multipart};
 
 use crate::{

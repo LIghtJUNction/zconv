@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add shared HTTP generation operation metadata and bounded path encoding for the conversation protocols. Validate Gemini's model action and SSE query at ingress.
+- Recognize string and structured provider stream failures, including Gemini HTTP-style errors and nested Responses terminal errors. The failure remains terminal across conversion strategies. Compatibility cases informed by [Magpie's upstream stream reader](https://github.com/yetone/magpie/blob/b05332d082ae64d1b8143b22a3ef2e8f6f472c0f/internal/gateway/upstream.go).
+
 - Accept explicit Anthropic direct tool callers in streamed and buffered messages. Calls from provider-side execution retain their explicit unsupported result.
 
 - Accept Responses terminal usage with supplemental audit breakdowns and absent or null reasoning summaries. Preserve authoritative aggregate counters and reject malformed extensions.

@@ -1532,6 +1532,9 @@ fn validate_event_name(event_type: &[u8], root: Value<'_, '_>) -> Result<(), Err
         .and_then(Value::as_string);
     if event_type != b"message"
         && !discriminator.is_some_and(|value| value.bytes().eq(event_type.iter().copied()))
+        && !(event_type == b"error"
+            && discriminator.is_none()
+            && decode::error_payload(root).is_some())
     {
         return Err(Error::InvalidInput {
             field: "SSE event name",

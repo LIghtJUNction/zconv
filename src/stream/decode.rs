@@ -94,6 +94,38 @@ fn empty_only(value: Value<'_, '_>, name: &'static str) -> Result<(), Error> {
     Ok(())
 }
 
+pub(super) fn error_payload<'a, 't>(value: Value<'a, 't>) -> Option<Value<'a, 't>> {
+    value.get("error").filter(|error| !error.is_null())
+}
+
+fn failure(error: Value<'_, '_>, typed_envelope: bool, sink: &mut impl Sink) -> Result<(), Error> {
+    fn text<'a>(value: Value<'a, '_>, name: &str) -> Option<Text<'a>> {
+        value.get(name)?.as_string().map(Text::Json)
+    }
+
+    if let Some(message) = error.as_string() {
+        return sink.failure(None, Text::Json(message));
+    }
+    let code_field = error.get("code");
+    let number = code_field
+        .filter(|code| code.kind() == Kind::Number)
+        .map(|code| Text::Utf8(code.raw()));
+    let code = text(error, "code")
+        .or_else(|| {
+            if typed_envelope {
+                None
+            } else {
+                text(error, "type")
+            }
+        })
+        .or_else(|| text(error, "status"))
+        .or(number);
+    let message = text(error, "message")
+        .or(code)
+        .ok_or_else(|| invalid("error"))?;
+    sink.failure(code, message)
+}
+
 pub(super) fn event(
     format: Format,
     value: Value<'_, '_>,
@@ -102,14 +134,8 @@ pub(super) fn event(
     if value.kind() != Kind::Object {
         return Err(invalid("event"));
     }
-    if let Some(error) = value.get("error") {
-        if error.kind() != Kind::Object {
-            return Err(invalid("error"));
-        }
-        return sink.failure(
-            optional(error, "code")?.or(optional(error, "type")?),
-            string(error, "message")?,
-        );
+    if let Some(error) = error_payload(value) {
+        return failure(error, false, sink);
     }
     match format.protocol {
         Protocol::OpenAiChat => chat(value, sink, false, format.profile),
@@ -990,7 +1016,7 @@ fn responses(value: Value<'_, '_>, sink: &mut impl Sink) -> Result<(), Error> {
         .and_then(Value::as_string)
         .ok_or_else(|| invalid("type"))?;
     if event_type.eq_str("error") {
-        return sink.failure(optional(value, "code")?, string(value, "message")?);
+        return failure(value, true, sink);
     }
     if event_type.eq_str("response.created") || event_type.eq_str("response.in_progress") {
         let response = object(value, "response")?;
@@ -1271,9 +1297,11 @@ fn responses(value: Value<'_, '_>, sink: &mut impl Sink) -> Result<(), Error> {
         {
             sink.usage(usage_openai(usage, true)?)?;
         }
+        if let Some(error) = error_payload(response) {
+            return failure(error, false, sink);
+        }
         if event_type.eq_str("response.failed") {
-            let error = object(response, "error")?;
-            return sink.failure(optional(error, "code")?, string(error, "message")?);
+            return Err(invalid("error"));
         }
         let completion = if event_type.eq_str("response.incomplete") {
             Completion::Incomplete

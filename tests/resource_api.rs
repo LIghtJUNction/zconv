@@ -5,11 +5,11 @@
 //! Provider/model limits beyond the documented wire contract are caller policy.
 
 use zconv::{
-    Error,
+    Error, Protocol,
     api::{
         self, Document, Embedding, EmbeddingInput, EmbeddingVector, EmbeddingsRequest,
-        EmbeddingsResponse, Encoding, Endpoint, FieldValue, FileUpload, JsonLines, ListQuery, Part,
-        Schema,
+        EmbeddingsResponse, Encoding, Endpoint, FieldValue, FileUpload, GenerationEndpoint,
+        JsonLines, ListQuery, Part, Schema,
     },
     json::{self, Kind, Limits, Token},
     sse,
@@ -17,6 +17,44 @@ use zconv::{
 
 const FILE: &str = r#"{"object":"file","id":"file-1","bytes":null,"created_at":1700000000,"filename":"batch.jsonl","purpose":"batch","status_details":null,"expires_at":null}"#;
 const BATCH: &str = r#"{"object":"batch","id":"batch-1","completion_window":"24h","endpoint":"/v1/responses","input_file_id":"file-1","status":"completed","created_at":1700000000,"output_file_id":"file-2","error_file_id":null,"request_counts":{"total":2,"completed":1,"failed":1},"metadata":{"project":"z"}}"#;
+
+#[test]
+fn generation_endpoints_keep_the_model_in_one_segment() {
+    for (protocol, path) in [
+        (Protocol::OpenAiCompletions, "/v1/completions"),
+        (Protocol::OpenAiChat, "/v1/chat/completions"),
+        (Protocol::OpenAiResponses, "/v1/responses"),
+        (Protocol::AnthropicMessages, "/v1/messages"),
+        (Protocol::GeminiInteractions, "/v1/interactions"),
+    ] {
+        let endpoint = GenerationEndpoint::new(protocol, true);
+        assert_eq!(
+            encoded(|out| endpoint.write_path(None, out)),
+            path.as_bytes()
+        );
+        assert!(endpoint.write_path(Some("m"), &mut [0; 64]).is_err());
+    }
+
+    let model = "vendor/model?alt=other:variant";
+    let (endpoint, parsed) = GenerationEndpoint::parse_gemini_segment(
+        "vendor/model?alt=other:variant:streamGenerateContent",
+        Some("alt=sse"),
+    )
+    .unwrap();
+    assert_eq!(parsed, model);
+    assert!(endpoint.is_streaming());
+    assert_eq!(
+        encoded(|out| endpoint.write_path(Some(model), out)),
+        b"/v1beta/models/vendor%2Fmodel%3Falt%3Dother%3Avariant:streamGenerateContent?alt=sse"
+    );
+    assert!(
+        GenerationEndpoint::parse_gemini_segment("m:generateContent", Some("alt=sse")).is_err()
+    );
+    assert!(
+        GenerationEndpoint::parse_gemini_segment("m:streamGenerateContent", Some("key=x")).is_err()
+    );
+    assert!(GenerationEndpoint::parse_gemini_segment("m:countTokens", None).is_err());
+}
 
 fn accepts(schema: Schema, input: &str) {
     let mut tokens = [Token::EMPTY; 512];

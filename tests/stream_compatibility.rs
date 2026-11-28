@@ -76,6 +76,74 @@ const CONTINUOUS: &str = concat!(
     "data: [DONE]\n\n"
 );
 
+#[test]
+fn provider_errors_stay_terminal_across_stream_strategies() {
+    for (source, name, payload, message, code) in [
+        (
+            Protocol::OpenAiChat,
+            "error",
+            r#"{"error":"connection lost"}"#,
+            "connection lost",
+            None,
+        ),
+        (
+            Protocol::GeminiGenerateContent,
+            "message",
+            r#"{"error":{"code":503,"status":"UNAVAILABLE","message":"busy"}}"#,
+            "busy",
+            Some("UNAVAILABLE"),
+        ),
+        (
+            Protocol::GeminiGenerateContent,
+            "message",
+            r#"{"error":{"code":503,"message":"busy"}}"#,
+            "busy",
+            Some("503"),
+        ),
+        (
+            Protocol::OpenAiResponses,
+            "response.failed",
+            r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"busy"},"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}"#,
+            "busy",
+            Some("server_error"),
+        ),
+        (
+            Protocol::OpenAiResponses,
+            "error",
+            r#"{"type":"error","message":"busy"}"#,
+            "busy",
+            None,
+        ),
+    ] {
+        let input = format!("event: {name}\ndata: {payload}\n\n");
+        for strategy in [Strategy::Direct, Strategy::Ir] {
+            let (output, _, _, usage, _) = run(
+                input.as_bytes(),
+                config(source, Protocol::OpenAiChat, strategy),
+                1,
+                7,
+            )
+            .unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert_eq!(output.matches("data: {\"error\":").count(), 1, "{output}");
+            assert!(
+                output.contains(&format!(r#""message":"{message}""#)),
+                "{output}"
+            );
+            if let Some(code) = code {
+                assert!(output.contains(&format!(r#""code":"{code}""#)), "{output}");
+            } else {
+                assert!(!output.contains(r#""code":"#), "{output}");
+            }
+            if name == "response.failed" {
+                assert_eq!(usage.output, Some(2));
+            }
+            assert!(!output.contains("response.completed"), "{output}");
+            assert!(!output.contains("[DONE]"), "{output}");
+        }
+    }
+}
+
 fn usage_values(wire: &[u8]) -> Vec<Option<u64>> {
     let mut values = Vec::new();
     for line in wire.split(|b| *b == b'\n') {

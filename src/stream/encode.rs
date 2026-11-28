@@ -755,11 +755,23 @@ impl<'a, 'b, 'c, 'd> Emitter<'a, 'b, 'c, 'd> {
         self.writer.raw(b"{\"id\":");
         self.item_id(item);
         if item.kind == BlockKind::Tool {
-            self.writer.raw(b",\"type\":\"function_call\",\"call_id\":");
+            self.writer.raw(if item.responses_custom_tool {
+                b",\"type\":\"custom_tool_call\",\"call_id\":"
+            } else {
+                b",\"type\":\"function_call\",\"call_id\":"
+            });
             quoted_span(&mut self.writer, self.aggregate, item.id);
             self.writer.raw(b",\"name\":");
             quoted_span(&mut self.writer, self.aggregate, item.name);
-            self.writer.raw(b",\"arguments\":");
+            if let Some(namespace) = item.responses_tool_namespace {
+                self.writer.raw(b",\"namespace\":");
+                quoted_span(&mut self.writer, self.aggregate, namespace);
+            }
+            self.writer.raw(if item.responses_custom_tool {
+                b",\"input\":"
+            } else {
+                b",\"arguments\":"
+            });
             if complete {
                 self.write_chain(item, true)?;
             } else {
@@ -858,6 +870,7 @@ impl<'a, 'b, 'c, 'd> Emitter<'a, 'b, 'c, 'd> {
             return Ok(());
         }
         if self.items[slot].kind == BlockKind::Tool
+            && !self.items[slot].responses_custom_tool
             && self.items[slot].length == 0
             && !self.items[slot].incomplete
         {
@@ -884,6 +897,9 @@ impl<'a, 'b, 'c, 'd> Emitter<'a, 'b, 'c, 'd> {
             }
             Protocol::OpenAiResponses => {
                 self.response_event(match item.kind {
+                    BlockKind::Tool if item.responses_custom_tool => {
+                        b"response.custom_tool_call_input.done"
+                    }
                     BlockKind::Tool => b"response.function_call_arguments.done",
                     BlockKind::ReasoningSummary => b"response.reasoning_summary_text.done",
                     BlockKind::Reasoning => b"response.reasoning_text.done",
@@ -898,6 +914,7 @@ impl<'a, 'b, 'c, 'd> Emitter<'a, 'b, 'c, 'd> {
                     self.response_part_index(item);
                 }
                 self.writer.raw(match item.kind {
+                    BlockKind::Tool if item.responses_custom_tool => b",\"input\":",
                     BlockKind::Tool => b",\"arguments\":",
                     BlockKind::Refusal => b",\"refusal\":",
                     _ => b",\"text\":",
@@ -1551,13 +1568,14 @@ impl Sink for Emitter<'_, '_, '_, '_> {
         }
         Ok(())
     }
-    fn block(
+    fn block_with_responses_tool(
         &mut self,
         key: Key,
         kind: BlockKind,
         id: Option<Text<'_>>,
         name: Option<Text<'_>>,
         item_id: Option<Text<'_>>,
+        tool: Option<ResponsesToolKind<'_>>,
     ) -> Result<(), Error> {
         if !self.state.begun || self.state.ended {
             return Err(Error::InvalidInput {
@@ -1568,6 +1586,29 @@ impl Sink for Emitter<'_, '_, '_, '_> {
         if self.config.gemini_chat_history && key.choice != 0 {
             return Err(Error::Unsupported {
                 feature: "multiple Gemini chat candidates",
+            });
+        }
+        if tool.is_some()
+            && (kind != BlockKind::Tool
+                || self.config.source.protocol != Protocol::OpenAiResponses
+                || self.config.target.protocol != Protocol::OpenAiResponses)
+        {
+            return Err(Error::Unsupported {
+                feature: "Responses-native stream tool target",
+            });
+        }
+        let responses_custom_tool = tool.is_some_and(|tool| tool.custom);
+        let namespace = tool.and_then(|tool| tool.namespace);
+        if namespace.is_some_and(|value| value.len() == 0) {
+            return Err(Error::InvalidInput {
+                field: "tool namespace",
+                reason: "empty namespace",
+            });
+        }
+        if responses_custom_tool && item_id.is_none_or(|value| value.len() == 0) {
+            return Err(Error::InvalidInput {
+                field: "tool item_id",
+                reason: "custom tool call requires an item ID",
             });
         }
         if self.lookup(key, Some(kind)).is_some() {
@@ -1746,6 +1787,7 @@ impl Sink for Emitter<'_, '_, '_, '_> {
                 item_id.map(|id| self.store(id)).transpose()?,
             )
         };
+        let responses_tool_namespace = namespace.map(|value| self.store(value)).transpose()?;
         self.items[slot] = ActiveItem {
             used: true,
             output_id,
@@ -1756,6 +1798,8 @@ impl Sink for Emitter<'_, '_, '_, '_> {
             part_index,
             id,
             name,
+            responses_custom_tool,
+            responses_tool_namespace,
             ..ActiveItem::EMPTY
         };
         self.state.item_count += 1;
@@ -1766,6 +1810,48 @@ impl Sink for Emitter<'_, '_, '_, '_> {
             return Ok(());
         }
         self.start_item(slot)
+    }
+    fn check_responses_tool(
+        &mut self,
+        key: Key,
+        identity: ResponsesToolIdentity<'_>,
+    ) -> Result<(), Error> {
+        let slot = self
+            .lookup(key, Some(BlockKind::Tool))
+            .ok_or(Error::InvalidInput {
+                field: "Responses tool item",
+                reason: "tool was never started",
+            })?;
+        let item = self.items[slot];
+        if identity.kind.custom != item.responses_custom_tool {
+            return Err(Error::InvalidInput {
+                field: "Responses tool item",
+                reason: "tool type changed",
+            });
+        }
+        let matches_span = |value: Option<Text<'_>>, expected: Option<Span>| {
+            value.is_none_or(|value| {
+                expected.is_some_and(|expected| {
+                    let bytes = span(self.aggregate, expected);
+                    match value {
+                        Text::Utf8(actual) => actual == bytes,
+                        Text::Json(actual) => actual.bytes().eq(bytes.iter().copied()),
+                    }
+                })
+            })
+        };
+        if !matches_span(identity.kind.namespace, item.responses_tool_namespace)
+            || ((item.responses_custom_tool || item.responses_tool_namespace.is_some())
+                && !(matches_span(identity.item_id, item.output_id)
+                    && matches_span(identity.call_id, Some(item.id))
+                    && matches_span(identity.name, Some(item.name))))
+        {
+            return Err(Error::InvalidInput {
+                field: "Responses tool item",
+                reason: "tool identity changed",
+            });
+        }
+        Ok(())
     }
     fn delta(&mut self, key: Key, kind: BlockKind, text: Text<'_>) -> Result<(), Error> {
         let slot = match self.lookup(key, Some(kind)) {
@@ -1884,6 +1970,9 @@ impl Sink for Emitter<'_, '_, '_, '_> {
             }
             Protocol::OpenAiResponses => {
                 self.response_event(match kind {
+                    BlockKind::Tool if item.responses_custom_tool => {
+                        b"response.custom_tool_call_input.delta"
+                    }
                     BlockKind::Tool => b"response.function_call_arguments.delta",
                     BlockKind::Refusal => b"response.refusal.delta",
                     BlockKind::ReasoningSummary => b"response.reasoning_summary_text.delta",

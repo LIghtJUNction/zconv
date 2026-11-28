@@ -384,6 +384,16 @@ pub enum EventKind {
     #[default]
     Begin,
     BlockStart,
+    /// Responses-native tool. `a` is the call ID, `b` is its name, and
+    /// `c` is the optional namespace. Custom tool input is arbitrary text.
+    ResponsesToolStart {
+        custom: bool,
+    },
+    /// Checks the wire identity of a Responses tool before a delta or snapshot.
+    /// The identifier fields use the same spans as `ResponsesToolStart`.
+    ResponsesToolCheck {
+        custom: bool,
+    },
     Delta,
     Signature,
     BlockEnd,
@@ -572,6 +582,8 @@ pub struct ActiveItem {
     signature: Option<Span>,
     signature_provider: Option<Format>,
     provider_block: ProviderBlock,
+    responses_custom_tool: bool,
+    responses_tool_namespace: Option<Span>,
 }
 impl ActiveItem {
     pub const EMPTY: Self = Self {
@@ -602,6 +614,8 @@ impl ActiveItem {
         signature: None,
         signature_provider: None,
         provider_block: ProviderBlock::None,
+        responses_custom_tool: false,
+        responses_tool_namespace: None,
     };
 }
 impl Default for ActiveItem {
@@ -1243,6 +1257,20 @@ impl<'a> Text<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ResponsesToolKind<'a> {
+    custom: bool,
+    namespace: Option<Text<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct ResponsesToolIdentity<'a> {
+    kind: ResponsesToolKind<'a>,
+    item_id: Option<Text<'a>>,
+    call_id: Option<Text<'a>>,
+    name: Option<Text<'a>>,
+}
+
 trait Sink {
     fn gemini_part(
         &mut self,
@@ -1265,6 +1293,22 @@ trait Sink {
         id: Option<Text<'_>>,
         name: Option<Text<'_>>,
         item_id: Option<Text<'_>>,
+    ) -> Result<(), Error> {
+        self.block_with_responses_tool(key, kind, id, name, item_id, None)
+    }
+    fn block_with_responses_tool(
+        &mut self,
+        key: Key,
+        kind: BlockKind,
+        id: Option<Text<'_>>,
+        name: Option<Text<'_>>,
+        item_id: Option<Text<'_>>,
+        tool: Option<ResponsesToolKind<'_>>,
+    ) -> Result<(), Error>;
+    fn check_responses_tool(
+        &mut self,
+        key: Key,
+        identity: ResponsesToolIdentity<'_>,
     ) -> Result<(), Error>;
     fn delta(&mut self, key: Key, kind: BlockKind, text: Text<'_>) -> Result<(), Error>;
     fn signature(
@@ -1371,10 +1415,13 @@ fn validate_arguments(
     aggregate: &mut [u8],
     tokens: &mut [Token],
 ) -> Result<(), Error> {
-    for item in items
-        .iter_mut()
-        .filter(|item| item.used && item.closed && item.kind == BlockKind::Tool && !item.validated)
-    {
+    for item in items.iter_mut().filter(|item| {
+        item.used
+            && item.closed
+            && item.kind == BlockKind::Tool
+            && !item.responses_custom_tool
+            && !item.validated
+    }) {
         if item.incomplete
             && item.finished
             && matches!(
@@ -1739,21 +1786,45 @@ impl Sink for Collector<'_, '_> {
             ..Event::EMPTY
         })
     }
-    fn block(
+    fn block_with_responses_tool(
         &mut self,
         key: Key,
         block: BlockKind,
         id: Option<Text<'_>>,
         name: Option<Text<'_>>,
         item_id: Option<Text<'_>>,
+        tool: Option<ResponsesToolKind<'_>>,
     ) -> Result<(), Error> {
         self.add(Event {
-            kind: EventKind::BlockStart,
+            kind: tool.map_or(EventKind::BlockStart, |tool| {
+                EventKind::ResponsesToolStart {
+                    custom: tool.custom,
+                }
+            }),
             key,
             block,
             a: self.text(id)?,
             b: self.text(name)?,
+            c: self.text(tool.and_then(|tool| tool.namespace))?,
             item_id: self.text(item_id)?,
+            ..Event::EMPTY
+        })
+    }
+    fn check_responses_tool(
+        &mut self,
+        key: Key,
+        identity: ResponsesToolIdentity<'_>,
+    ) -> Result<(), Error> {
+        self.add(Event {
+            kind: EventKind::ResponsesToolCheck {
+                custom: identity.kind.custom,
+            },
+            key,
+            block: BlockKind::Tool,
+            a: self.text(identity.call_id)?,
+            b: self.text(identity.name)?,
+            c: self.text(identity.kind.namespace)?,
+            item_id: self.text(identity.item_id)?,
             ..Event::EMPTY
         })
     }
@@ -1989,6 +2060,29 @@ fn replay(
             a,
             b,
             event_text(event.item_id, payload)?,
+        ),
+        EventKind::ResponsesToolStart { custom } => sink.block_with_responses_tool(
+            event.key,
+            event.block,
+            a,
+            b,
+            event_text(event.item_id, payload)?,
+            Some(ResponsesToolKind {
+                custom,
+                namespace: event_text(event.c, payload)?,
+            }),
+        ),
+        EventKind::ResponsesToolCheck { custom } => sink.check_responses_tool(
+            event.key,
+            ResponsesToolIdentity {
+                kind: ResponsesToolKind {
+                    custom,
+                    namespace: event_text(event.c, payload)?,
+                },
+                item_id: event_text(event.item_id, payload)?,
+                call_id: a,
+                name: b,
+            },
         ),
         EventKind::Delta | EventKind::Signature if event.c.present => {
             let value = Some(required_text(a)?);

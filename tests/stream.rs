@@ -623,6 +623,111 @@ fn snapshot_mismatch_and_duplicate_lifecycle_are_rejected() {
     ));
 }
 
+const RESPONSES_NATIVE_TOOLS: &str = r#"data: {"type":"response.created","response":{"id":"r1","model":"m","created_at":7}}
+
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"custom_tool_call","id":"ctc_0","call_id":"call_0","name":"edit","input":""}}
+
+data: {"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"ctc_0","delta":"edit\n> "}
+
+data: {"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"ctc_0","delta":"换行"}
+
+data: {"type":"response.custom_tool_call_input.done","output_index":0,"item_id":"ctc_0","input":"edit\n> 换行"}
+
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","id":"ctc_0","call_id":"call_0","name":"edit","input":"edit\n> 换行","status":"completed"}}
+
+data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"workspace","name":"edit","arguments":""}}
+
+data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"{\"line\":4}"}
+
+data: {"type":"response.function_call_arguments.done","output_index":1,"item_id":"fc_1","name":"edit","arguments":"{\"line\":4}"}
+
+data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"workspace","name":"edit","arguments":"{\"line\":4}","status":"completed"}}
+
+data: {"type":"response.completed","response":{"id":"r1","model":"m","created_at":7,"output":[{"type":"custom_tool_call","id":"ctc_0","call_id":"call_0","name":"edit","input":"edit\n> 换行"},{"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"workspace","name":"edit","arguments":"{\"line\":4}"}],"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}}
+
+"#;
+
+#[test]
+fn responses_native_tools_preserve_their_identity_input_and_receipt() {
+    let response = Protocol::OpenAiResponses;
+    let input = RESPONSES_NATIVE_TOOLS.as_bytes();
+    let (direct, _, _, usage, _) =
+        run(input, config(response, response, Strategy::Direct), 3, 17).unwrap();
+    let (ir, _, _, _, _) = run(input, config(response, response, Strategy::Ir), 6, 19).unwrap();
+    assert_eq!(direct, ir);
+    assert_eq!(usage.input, Some(5));
+    assert_eq!(usage.output, Some(3));
+
+    let payloads = json_events(&direct);
+    let terminal = std::str::from_utf8(payloads.last().unwrap()).unwrap();
+    assert!(terminal.contains(r#""type":"response.completed""#));
+    assert!(terminal.contains(r#""id":"ctc_0","type":"custom_tool_call","call_id":"call_0","name":"edit","input":"edit\n> 换行""#));
+    assert!(terminal.contains(r#""id":"fc_1","type":"function_call","call_id":"call_1","name":"edit","namespace":"workspace","arguments":"{\"line\":4}""#));
+    let wire = std::str::from_utf8(&direct).unwrap();
+    assert_eq!(
+        wire.matches("event: response.custom_tool_call_input.delta")
+            .count(),
+        2
+    );
+    assert_eq!(
+        wire.matches("event: response.custom_tool_call_input.done")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn responses_native_tool_mismatches_and_other_wire_formats_are_rejected() {
+    let response = Protocol::OpenAiResponses;
+    for strategy in [Strategy::Direct, Strategy::Ir] {
+        let (error, wire) = run(
+            RESPONSES_NATIVE_TOOLS.as_bytes(),
+            config(response, Protocol::OpenAiChat, strategy),
+            256,
+            4096,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Unsupported {
+                feature: "Responses-native stream tool target"
+            }
+        ));
+        assert!(!std::str::from_utf8(&wire).unwrap().contains("call_0"));
+        for (from, to) in [
+            (
+                r#""item_id":"ctc_0","delta":"换行""#,
+                r#""item_id":"ctc_other","delta":"换行""#,
+            ),
+            (
+                r#""type":"response.custom_tool_call_input.delta""#,
+                r#""type":"response.function_call_arguments.delta""#,
+            ),
+            (
+                r#""call_id":"call_1","namespace":"workspace","name":"edit","arguments":"{\"line\":4}","status""#,
+                r#""call_id":"call_1","namespace":"other","name":"edit","arguments":"{\"line\":4}","status""#,
+            ),
+        ] {
+            assert!(RESPONSES_NATIVE_TOOLS.contains(from));
+            let broken = RESPONSES_NATIVE_TOOLS.replace(from, to);
+            let (error, _) = run(
+                broken.as_bytes(),
+                config(response, response, strategy),
+                71,
+                4096,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                Error::InvalidInput {
+                    field: "Responses tool item",
+                    ..
+                }
+            ));
+        }
+    }
+}
+
 #[test]
 fn multi_choice_indices_survive_and_single_choice_targets_reject() {
     let input = concat!(

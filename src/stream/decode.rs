@@ -1025,18 +1025,19 @@ fn responses(value: Value<'_, '_>, sink: &mut impl Sink) -> Result<(), Error> {
             index: index(value, "output_index")?,
             ..Key::default()
         };
-        if eq(item, "type", "function_call") {
-            sink.block(
+        if let Some(tool) = responses_tool_kind(item)? {
+            sink.block_with_responses_tool(
                 key,
                 BlockKind::Tool,
                 Some(string(item, "call_id")?),
                 Some(string(item, "name")?),
                 optional(item, "id")?,
+                (tool.custom || tool.namespace.is_some()).then_some(tool),
             )?;
-            if let Some(arguments) = optional(item, "arguments")?
-                && arguments.len() != 0
+            if let Some(input) = optional(item, responses_tool_input_field(tool.custom))?
+                && input.len() != 0
             {
-                sink.delta(key, BlockKind::Tool, arguments)?;
+                sink.delta(key, BlockKind::Tool, input)?;
             }
         } else if eq(item, "type", "message") {
             if item.get("role").is_some() && !eq(item, "role", "assistant") {
@@ -1091,12 +1092,47 @@ fn responses(value: Value<'_, '_>, sink: &mut impl Sink) -> Result<(), Error> {
         }
         return Ok(());
     }
+    let custom = event_type.eq_str("response.custom_tool_call_input.delta")
+        || event_type.eq_str("response.custom_tool_call_input.done");
+    let tool_delta = event_type.eq_str("response.function_call_arguments.delta")
+        || event_type.eq_str("response.custom_tool_call_input.delta");
+    let tool_done = event_type.eq_str("response.function_call_arguments.done")
+        || event_type.eq_str("response.custom_tool_call_input.done");
+    if tool_delta || tool_done {
+        let key = Key {
+            index: index(value, "output_index")?,
+            ..Key::default()
+        };
+        sink.check_responses_tool(
+            key,
+            ResponsesToolIdentity {
+                kind: ResponsesToolKind {
+                    custom,
+                    namespace: optional(value, "namespace")?,
+                },
+                item_id: if custom {
+                    Some(string(value, "item_id")?)
+                } else {
+                    optional(value, "item_id")?
+                },
+                call_id: None,
+                name: optional(value, "name")?,
+            },
+        )?;
+        return if tool_delta {
+            sink.delta(key, BlockKind::Tool, string(value, "delta")?)
+        } else {
+            sink.snapshot(
+                key,
+                BlockKind::Tool,
+                string(value, responses_tool_input_field(custom))?,
+            )
+        };
+    }
     let kind = if event_type.eq_str("response.output_text.delta") {
         Some(BlockKind::Text)
     } else if event_type.eq_str("response.refusal.delta") {
         Some(BlockKind::Refusal)
-    } else if event_type.eq_str("response.function_call_arguments.delta") {
-        Some(BlockKind::Tool)
     } else if event_type.eq_str("response.reasoning_summary_text.delta") {
         Some(BlockKind::ReasoningSummary)
     } else if event_type.eq_str("response.reasoning_text.delta") {
@@ -1122,12 +1158,9 @@ fn responses(value: Value<'_, '_>, sink: &mut impl Sink) -> Result<(), Error> {
     // Final snapshots are verified against accumulated deltas, never appended.
     if event_type.eq_str("response.output_text.done")
         || event_type.eq_str("response.refusal.done")
-        || event_type.eq_str("response.function_call_arguments.done")
         || event_type.eq_str("response.reasoning_text.done")
     {
-        let kind = if event_type.eq_str("response.function_call_arguments.done") {
-            BlockKind::Tool
-        } else if event_type.eq_str("response.refusal.done") {
+        let kind = if event_type.eq_str("response.refusal.done") {
             BlockKind::Refusal
         } else if event_type.eq_str("response.reasoning_text.done") {
             BlockKind::Reasoning
@@ -1145,9 +1178,7 @@ fn responses(value: Value<'_, '_>, sink: &mut impl Sink) -> Result<(), Error> {
             kind,
             string(
                 value,
-                if kind == BlockKind::Tool {
-                    "arguments"
-                } else if kind == BlockKind::Refusal {
+                if kind == BlockKind::Refusal {
                     "refusal"
                 } else {
                     "text"
@@ -1307,7 +1338,7 @@ fn responses(value: Value<'_, '_>, sink: &mut impl Sink) -> Result<(), Error> {
                 return Err(invalid("output"));
             }
             for (output_index, item) in output.array().enumerate() {
-                tools |= eq(item, "type", "function_call");
+                tools |= eq(item, "type", "function_call") || eq(item, "type", "custom_tool_call");
                 response_snapshot(
                     item,
                     u32::try_from(output_index).map_err(|_| invalid("output_index"))?,
@@ -1341,6 +1372,21 @@ fn responses(value: Value<'_, '_>, sink: &mut impl Sink) -> Result<(), Error> {
     })
 }
 
+fn responses_tool_kind<'a>(item: Value<'a, '_>) -> Result<Option<ResponsesToolKind<'a>>, Error> {
+    let custom = eq(item, "type", "custom_tool_call");
+    if !custom && !eq(item, "type", "function_call") {
+        return Ok(None);
+    }
+    Ok(Some(ResponsesToolKind {
+        custom,
+        namespace: optional(item, "namespace")?,
+    }))
+}
+
+const fn responses_tool_input_field(custom: bool) -> &'static str {
+    if custom { "input" } else { "arguments" }
+}
+
 fn response_snapshot(
     item: Value<'_, '_>,
     output_index: u32,
@@ -1350,8 +1396,21 @@ fn response_snapshot(
         index: output_index,
         ..Key::default()
     };
-    if eq(item, "type", "function_call") {
-        return sink.snapshot(key, BlockKind::Tool, string(item, "arguments")?);
+    if let Some(tool) = responses_tool_kind(item)? {
+        sink.check_responses_tool(
+            key,
+            ResponsesToolIdentity {
+                kind: tool,
+                item_id: optional(item, "id")?,
+                call_id: optional(item, "call_id")?,
+                name: optional(item, "name")?,
+            },
+        )?;
+        return sink.snapshot(
+            key,
+            BlockKind::Tool,
+            string(item, responses_tool_input_field(tool.custom))?,
+        );
     }
     if eq(item, "type", "message") {
         array(item, "content")?;
